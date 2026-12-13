@@ -8,61 +8,127 @@ on:
       - '*.zip'
       - '.github/workflows/build-android.yml'
 
+permissions:
+  contents: read
+
 jobs:
-  android:
+  build-android:
     runs-on: ubuntu-latest
 
     steps:
+      # 1. Download repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # 2. Java setup
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android NDK
+      # 3. Install Android SDK without setup-android action
+      - name: Install Android SDK packages
         run: |
-          sdkmanager "platforms;android-35" \
-                     "build-tools;35.0.0" \
-                     "ndk;27.2.12479018"
+          set -e
 
-      - name: Extract game ZIP
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          echo "Android SDK: $SDK"
+
+          SDKMANAGER=$(find "$SDK/cmdline-tools" \
+            -type f -name sdkmanager | head -1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "sdkmanager not found"
+            exit 1
+          fi
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" --install \
+            "platform-tools" \
+            "platforms;android-35" \
+            "build-tools;35.0.0" \
+            "ndk;27.2.12479018"
+
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
+
+      # 4. Locate and extract uploaded ZIP
+      - name: Extract project ZIP
         run: |
+          set -e
+
+          ARCHIVE=$(find . -maxdepth 1 \
+            -type f -iname '*.zip' | head -1)
+
+          if [ -z "$ARCHIVE" ]; then
+            echo "Project ZIP not found"
+            exit 1
+          fi
+
           mkdir extracted
-          unzip -q "$(find . -maxdepth 1 -name '*.zip' | head -1)" -d extracted
+          unzip -q "$ARCHIVE" -d extracted
 
-          test -f extracted/android/main.cpp
+          ANDROID_DIR=$(find extracted \
+            -type f -path '*/android/main.cpp' \
+            -printf '%h\n' | head -1)
 
+          if [ -z "$ANDROID_DIR" ]; then
+            echo "android/main.cpp not found"
+            exit 1
+          fi
+
+          echo "GAME_ANDROID_DIR=$ANDROID_DIR" >> "$GITHUB_ENV"
+
+      # 5. Download official SDL2
       - name: Download SDL2
         run: |
-          git clone --depth 1 --branch release-2.32.10 \
+          git clone --depth 1 \
+            --branch release-2.32.10 \
             https://github.com/libsdl-org/SDL.git SDL2
 
+          test -d SDL2/android-project
+          test -f SDL2/src/main/android/SDL_android_main.c
+
+      # 6. Create official SDL Android project
       - name: Prepare Android project
         run: |
-          mkdir AndroidBuild
-          cp -R SDL2/android-project/. AndroidBuild/
+          set -e
+
+          cp -a SDL2/android-project AndroidBuild
+
           mkdir -p AndroidBuild/app/jni/SDL
-          cp -R SDL2/. AndroidBuild/app/jni/SDL/
+          cp -a SDL2/. AndroidBuild/app/jni/SDL/
 
+          # Copy complete Android game source
           mkdir -p AndroidBuild/app/jni/src/game
-          cp -R extracted/android/. AndroidBuild/app/jni/src/game/
+          cp -a "$GAME_ANDROID_DIR/." \
+            AndroidBuild/app/jni/src/game/
 
+          # SDL Android main entry glue
           cp SDL2/src/main/android/SDL_android_main.c \
-             AndroidBuild/app/jni/src/
+            AndroidBuild/app/jni/src/
 
-      - name: Configure native build
+          # Compatibility for existing SDL2/SDL.h includes
+          mkdir -p AndroidBuild/app/jni/src/SDL2
+          cp -a SDL2/include/. \
+            AndroidBuild/app/jni/src/SDL2/
+
+          # Package game data
+          mkdir -p AndroidBuild/app/src/main/assets
+          cp "$GAME_ANDROID_DIR/chem_discovered_salts.txt" \
+            AndroidBuild/app/src/main/assets/ || true
+
+      # 7. Configure native compiler
+      - name: Configure Android NDK
         run: |
           cat > AndroidBuild/app/jni/Application.mk <<'EOF'
           APP_ABI := arm64-v8a
           APP_PLATFORM := android-21
           APP_STL := c++_shared
-          APP_CPPFLAGS := -std=c++17 -O2 -pthread
+          APP_CPPFLAGS := -std=c++17 -O2 -fexceptions -frtti
+          APP_OPTIM := release
           EOF
 
           cat > AndroidBuild/app/jni/src/Android.mk <<'EOF'
@@ -72,32 +138,61 @@ jobs:
 
           LOCAL_MODULE := main
 
-          LOCAL_SRC_FILES := \
-              SDL_android_main.c \
-              game/main.cpp
-
           LOCAL_C_INCLUDES := \
+              $(LOCAL_PATH) \
               $(LOCAL_PATH)/game \
               $(LOCAL_PATH)/../SDL/include \
               $(LOCAL_PATH)/../SDL/src
 
-          LOCAL_CPPFLAGS := -std=c++17 -O2 -pthread
+          LOCAL_SRC_FILES := \
+              SDL_android_main.c \
+              game/main.cpp
 
           LOCAL_SHARED_LIBRARIES := SDL2
+
+          LOCAL_CPPFLAGS := -std=c++17 -O2 -fexceptions -frtti
+
+          LOCAL_CFLAGS := -DGL_GLEXT_PROTOTYPES
 
           LOCAL_LDLIBS := -lGLESv2 -llog -landroid
 
           include $(BUILD_SHARED_LIBRARY)
           EOF
 
-      - name: Build APK
+      # 8. Build APK
+      - name: Build Android APK
+        working-directory: AndroidBuild
         run: |
-          cd AndroidBuild
-          chmod +x gradlew
-          ./gradlew assembleDebug
+          set -e
 
+          chmod +x gradlew
+
+          ./gradlew \
+            --no-daemon \
+            --stacktrace \
+            assembleDebug
+
+      # 9. Verify APK
+      - name: Verify APK
+        run: |
+          APK=$(find AndroidBuild/app/build/outputs/apk \
+            -type f -name '*.apk' | head -1)
+
+          if [ -z "$APK" ]; then
+            echo "APK was not generated"
+            exit 1
+          fi
+
+          mkdir -p release
+          cp "$APK" release/Chemistry-Game-Android.apk
+
+          ls -lh release/
+
+      # 10. Upload APK
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
-          name: Chemistry-Game-Android
-          path: AndroidBuild/app/build/outputs/apk/debug/*.apk
+          name: Chemistry-Game-Android-ARM64
+          path: release/Chemistry-Game-Android.apk
+          if-no-files-found: error
+          retention-days: 14
