@@ -1,0 +1,103 @@
+
+name: Build Chemistry Game Android
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '*.zip'
+      - '.github/workflows/build-android.yml'
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android NDK
+        run: |
+          sdkmanager "platforms;android-35" \
+                     "build-tools;35.0.0" \
+                     "ndk;27.2.12479018"
+
+      - name: Extract game ZIP
+        run: |
+          mkdir extracted
+          unzip -q "$(find . -maxdepth 1 -name '*.zip' | head -1)" -d extracted
+
+          test -f extracted/android/main.cpp
+
+      - name: Download SDL2
+        run: |
+          git clone --depth 1 --branch release-2.32.10 \
+            https://github.com/libsdl-org/SDL.git SDL2
+
+      - name: Prepare Android project
+        run: |
+          mkdir AndroidBuild
+          cp -R SDL2/android-project/. AndroidBuild/
+          mkdir -p AndroidBuild/app/jni/SDL
+          cp -R SDL2/. AndroidBuild/app/jni/SDL/
+
+          mkdir -p AndroidBuild/app/jni/src/game
+          cp -R extracted/android/. AndroidBuild/app/jni/src/game/
+
+          cp SDL2/src/main/android/SDL_android_main.c \
+             AndroidBuild/app/jni/src/
+
+      - name: Configure native build
+        run: |
+          cat > AndroidBuild/app/jni/Application.mk <<'EOF'
+          APP_ABI := arm64-v8a
+          APP_PLATFORM := android-21
+          APP_STL := c++_shared
+          APP_CPPFLAGS := -std=c++17 -O2 -pthread
+          EOF
+
+          cat > AndroidBuild/app/jni/src/Android.mk <<'EOF'
+          LOCAL_PATH := $(call my-dir)
+
+          include $(CLEAR_VARS)
+
+          LOCAL_MODULE := main
+
+          LOCAL_SRC_FILES := \
+              SDL_android_main.c \
+              game/main.cpp
+
+          LOCAL_C_INCLUDES := \
+              $(LOCAL_PATH)/game \
+              $(LOCAL_PATH)/../SDL/include \
+              $(LOCAL_PATH)/../SDL/src
+
+          LOCAL_CPPFLAGS := -std=c++17 -O2 -pthread
+
+          LOCAL_SHARED_LIBRARIES := SDL2
+
+          LOCAL_LDLIBS := -lGLESv2 -llog -landroid
+
+          include $(BUILD_SHARED_LIBRARY)
+          EOF
+
+      - name: Build APK
+        run: |
+          cd AndroidBuild
+          chmod +x gradlew
+          ./gradlew assembleDebug
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chemistry-Game-Android
+          path: AndroidBuild/app/build/outputs/apk/debug/*.apk
