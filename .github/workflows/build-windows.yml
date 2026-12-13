@@ -1,0 +1,81 @@
+
+name: Build Chemistry Game Windows
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/build-windows.yml'
+      - '*.zip'
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    defaults:
+      run:
+        shell: msys2 {0}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            make
+            unzip
+            zip
+            mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-SDL2
+            mingw-w64-x86_64-angleproject
+
+      - name: Extract uploaded project
+        run: |
+          mkdir extracted
+          shopt -s nullglob
+          archives=( *.zip )
+          if [ ${#archives[@]} -eq 0 ]; then
+            echo "No project ZIP found!"
+            exit 1
+          fi
+          unzip -q "${archives[0]}" -d extracted
+
+          if [ ! -f extracted/pc/main.cpp ]; then
+            echo "pc/main.cpp not found in archive"
+            exit 1
+          fi
+
+      - name: Compile Windows game
+        run: |
+          cd extracted/pc
+          make -f Makefile.pc
+
+          test -f chem_game_pc.exe
+
+      - name: Package Windows game
+        run: |
+          mkdir release
+
+          cp extracted/pc/chem_game_pc.exe release/
+          cp extracted/pc/chem_discovered_salts.txt release/
+          cp extracted/CONTROLS.md release/ || true
+
+          cp /mingw64/bin/SDL2.dll release/
+          cp /mingw64/bin/libGLESv2.dll release/
+          cp /mingw64/bin/libEGL.dll release/
+          cp /mingw64/bin/libstdc++-6.dll release/
+          cp /mingw64/bin/libgcc_s_seh-1.dll release/
+          cp /mingw64/bin/libwinpthread-1.dll release/
+
+          cd release
+          zip -r ../Chemistry-Game-Windows.zip .
+
+      - name: Upload EXE
+        uses: actions/upload-artifact@v4
+        with:
+          name: Chemistry-Game-Windows
+          path: Chemistry-Game-Windows.zip
