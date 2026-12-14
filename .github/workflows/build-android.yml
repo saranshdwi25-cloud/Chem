@@ -16,24 +16,23 @@ jobs:
     runs-on: ubuntu-latest
 
     steps:
-      # 1. Download repository
+      # 1. Checkout repository
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      # 2. Java setup
+      # 2. Java
       - name: Setup Java
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
 
-      # 3. Install Android SDK without setup-android action
-      - name: Install Android SDK packages
+      # 3. Android SDK
+      - name: Setup Android SDK
         run: |
           set -e
 
           SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          echo "Android SDK: $SDK"
 
           SDKMANAGER=$(find "$SDK/cmdline-tools" \
             -type f -name sdkmanager | head -1)
@@ -54,8 +53,8 @@ jobs:
           echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_HOME=$SDK/ndk/27.2.12479018" >> "$GITHUB_ENV"
 
-      # 4. Locate and extract uploaded ZIP
-      - name: Extract project ZIP
+      # 4. Find and extract ZIP
+      - name: Extract project
         run: |
           set -e
 
@@ -63,35 +62,35 @@ jobs:
             -type f -iname '*.zip' | head -1)
 
           if [ -z "$ARCHIVE" ]; then
-            echo "Project ZIP not found"
+            echo "Project ZIP not found!"
             exit 1
           fi
 
           mkdir extracted
           unzip -q "$ARCHIVE" -d extracted
 
-          ANDROID_DIR=$(find extracted \
+          GAME_DIR=$(find extracted \
             -type f -path '*/android/main.cpp' \
             -printf '%h\n' | head -1)
 
-          if [ -z "$ANDROID_DIR" ]; then
-            echo "android/main.cpp not found"
+          if [ -z "$GAME_DIR" ]; then
+            echo "android/main.cpp not found!"
             exit 1
           fi
 
-          echo "GAME_ANDROID_DIR=$ANDROID_DIR" >> "$GITHUB_ENV"
+          echo "GAME_ANDROID_DIR=$GAME_DIR" >> "$GITHUB_ENV"
 
-      # 5. Download official SDL2
+      # 5. Download SDL2
       - name: Download SDL2
         run: |
           git clone --depth 1 \
             --branch release-2.32.10 \
             https://github.com/libsdl-org/SDL.git SDL2
 
-          test -d SDL2/android-project
           test -f SDL2/src/main/android/SDL_android_main.c
+          test -d SDL2/android-project
 
-      # 6. Create official SDL Android project
+      # 6. Prepare project
       - name: Prepare Android project
         run: |
           set -e
@@ -101,26 +100,25 @@ jobs:
           mkdir -p AndroidBuild/app/jni/SDL
           cp -a SDL2/. AndroidBuild/app/jni/SDL/
 
-          # Copy complete Android game source
           mkdir -p AndroidBuild/app/jni/src/game
+
           cp -a "$GAME_ANDROID_DIR/." \
             AndroidBuild/app/jni/src/game/
 
-          # SDL Android main entry glue
           cp SDL2/src/main/android/SDL_android_main.c \
             AndroidBuild/app/jni/src/
 
-          # Compatibility for existing SDL2/SDL.h includes
           mkdir -p AndroidBuild/app/jni/src/SDL2
+
           cp -a SDL2/include/. \
             AndroidBuild/app/jni/src/SDL2/
 
-          # Package game data
           mkdir -p AndroidBuild/app/src/main/assets
+
           cp "$GAME_ANDROID_DIR/chem_discovered_salts.txt" \
             AndroidBuild/app/src/main/assets/ || true
 
-      # 7. Configure native compiler
+      # 7. Configure NDK
       - name: Configure Android NDK
         run: |
           cat > AndroidBuild/app/jni/Application.mk <<'EOF'
@@ -138,57 +136,140 @@ jobs:
 
           LOCAL_MODULE := main
 
-          LOCAL_C_INCLUDES := \
-              $(LOCAL_PATH) \
-              $(LOCAL_PATH)/game \
-              $(LOCAL_PATH)/../SDL/include \
-              $(LOCAL_PATH)/../SDL/src
-
           LOCAL_SRC_FILES := \
               SDL_android_main.c \
               game/main.cpp
 
-          LOCAL_SHARED_LIBRARIES := SDL2
+          LOCAL_C_INCLUDES := \
+              $(LOCAL_PATH) \
+              $(LOCAL_PATH)/game \
+              $(LOCAL_PATH)/SDL2 \
+              $(LOCAL_PATH)/../SDL/include \
+              $(LOCAL_PATH)/../SDL/src
 
           LOCAL_CPPFLAGS := -std=c++17 -O2 -fexceptions -frtti
 
-          LOCAL_CFLAGS := -DGL_GLEXT_PROTOTYPES
+          LOCAL_SHARED_LIBRARIES := SDL2
 
           LOCAL_LDLIBS := -lGLESv2 -llog -landroid
 
           include $(BUILD_SHARED_LIBRARY)
           EOF
 
-      # 8. Build APK
+      # 8. Setup Gradle cache
+      - name: Setup Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      # 9. Configure Maven mirrors
+      - name: Configure Maven mirrors
+        run: |
+          mkdir -p "$HOME/.gradle"
+
+          cat > "$HOME/.gradle/init.gradle" <<'EOF'
+          allprojects {
+              buildscript {
+                  repositories {
+                      maven {
+                          url 'https://maven.aliyun.com/repository/google'
+                      }
+                      maven {
+                          url 'https://maven-central.storage-download.googleapis.com/maven2/'
+                      }
+                      maven {
+                          url 'https://maven.aliyun.com/repository/central'
+                      }
+                  }
+              }
+
+              repositories {
+                  maven {
+                      url 'https://maven.aliyun.com/repository/google'
+                  }
+                  maven {
+                      url 'https://maven-central.storage-download.googleapis.com/maven2/'
+                  }
+                  maven {
+                      url 'https://maven.aliyun.com/repository/central'
+                  }
+              }
+          }
+
+          settingsEvaluated { settings ->
+              settings.pluginManagement.repositories {
+                  maven {
+                      url 'https://maven.aliyun.com/repository/gradle-plugin'
+                  }
+                  maven {
+                      url 'https://maven.aliyun.com/repository/google'
+                  }
+                  maven {
+                      url 'https://maven-central.storage-download.googleapis.com/maven2/'
+                  }
+              }
+          }
+          EOF
+
+      # 10. Build APK with retry
       - name: Build Android APK
         working-directory: AndroidBuild
+        shell: bash
         run: |
-          set -e
+          set -o pipefail
 
           chmod +x gradlew
 
-          ./gradlew \
-            --no-daemon \
-            --stacktrace \
-            assembleDebug
+          for attempt in 1 2 3 4; do
 
-      # 9. Verify APK
+            echo "=================================="
+            echo "ANDROID BUILD ATTEMPT $attempt / 4"
+            echo "=================================="
+
+            if ./gradlew \
+              --no-daemon \
+              --max-workers=2 \
+              --stacktrace \
+              assembleDebug 2>&1 | tee build.log; then
+
+              echo "BUILD SUCCESSFUL"
+              exit 0
+            fi
+
+            if ! grep -Eqi \
+              '429|Too Many Requests|HTTP 429' build.log; then
+
+              echo "Compilation or configuration error!"
+              exit 1
+            fi
+
+            echo "Maven rate limit detected."
+            sleep $((attempt * 30))
+
+          done
+
+          echo "All build attempts failed."
+          exit 1
+
+      # 11. Verify APK
       - name: Verify APK
         run: |
+          set -e
+
           APK=$(find AndroidBuild/app/build/outputs/apk \
             -type f -name '*.apk' | head -1)
 
           if [ -z "$APK" ]; then
-            echo "APK was not generated"
+            echo "APK not generated!"
             exit 1
           fi
 
           mkdir -p release
-          cp "$APK" release/Chemistry-Game-Android.apk
+
+          cp "$APK" \
+            release/Chemistry-Game-Android.apk
 
           ls -lh release/
 
-      # 10. Upload APK
+      # 12. Upload APK
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
         with:
