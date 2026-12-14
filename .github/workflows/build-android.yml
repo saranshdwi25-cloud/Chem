@@ -1,5 +1,5 @@
 
-name: Build Chemistry Game Android
+name: Build Chemistry Lab Android
 
 on:
   workflow_dispatch:
@@ -7,6 +7,7 @@ on:
     paths:
       - '.github/workflows/build-android.yml'
       - '*.zip'
+      - 'chemistry_icon.png'
 
 permissions:
   contents: read
@@ -72,13 +73,12 @@ jobs:
 
           if [ -z "$GAME_DIR" ]; then
             echo "ERROR: android/main.cpp not found"
-            find extracted -maxdepth 4 -type f | head -100
             exit 1
           fi
 
           echo "GAME_ANDROID_DIR=$GITHUB_WORKSPACE/$GAME_DIR" >> "$GITHUB_ENV"
 
-          echo "Found game: $GAME_DIR"
+          echo "Game source: $GAME_DIR"
 
       - name: Download SDL2
         shell: bash
@@ -116,7 +116,137 @@ jobs:
               AndroidBuild/app/src/main/assets/
           fi
 
-          echo "Android project prepared"
+          echo "Project prepared"
+
+      - name: Set app name and landscape orientation
+        shell: bash
+        run: |
+          set -e
+
+          MANIFEST="AndroidBuild/app/src/main/AndroidManifest.xml"
+          STRINGS="AndroidBuild/app/src/main/res/values/strings.xml"
+          BUILD_GRADLE="AndroidBuild/app/build.gradle"
+
+          test -f "$MANIFEST"
+          test -f "$STRINGS"
+          test -f "$BUILD_GRADLE"
+
+          python3 - <<'PY'
+          import re
+
+          manifest = "AndroidBuild/app/src/main/AndroidManifest.xml"
+
+          with open(manifest, "r", encoding="utf-8") as f:
+              data = f.read()
+
+          if re.search(r'android:screenOrientation="[^"]+"', data):
+              data = re.sub(
+                  r'android:screenOrientation="[^"]+"',
+                  'android:screenOrientation="landscape"',
+                  data,
+                  count=1
+              )
+          else:
+              data, count = re.subn(
+                  r'<activity\b',
+                  '<activity android:screenOrientation="landscape"',
+                  data,
+                  count=1
+              )
+              if count == 0:
+                  raise SystemExit("No activity tag found in manifest")
+
+          with open(manifest, "w", encoding="utf-8") as f:
+              f.write(data)
+
+          strings = "AndroidBuild/app/src/main/res/values/strings.xml"
+
+          with open(strings, "r", encoding="utf-8") as f:
+              data = f.read()
+
+          data, count = re.subn(
+              r'(<string\s+name="app_name"[^>]*>).*?(</string>)',
+              r'\1Chemistry Lab\2',
+              data,
+              count=1,
+              flags=re.S
+          )
+
+          if count == 0:
+              raise SystemExit("app_name string not found")
+
+          with open(strings, "w", encoding="utf-8") as f:
+              f.write(data)
+
+          gradle = "AndroidBuild/app/build.gradle"
+
+          with open(gradle, "r", encoding="utf-8") as f:
+              data = f.read()
+
+          if "abiFilters 'arm64-v8a'" not in data:
+              match = re.search(r'\bdefaultConfig\s*\{', data)
+              if not match:
+                  raise SystemExit("defaultConfig block not found")
+
+              insert = """
+                  ndk {
+                      abiFilters 'arm64-v8a'
+                  }
+              """
+
+              pos = match.end()
+              data = data[:pos] + insert + data[pos:]
+
+          with open(gradle, "w", encoding="utf-8") as f:
+              f.write(data)
+
+          print("App name: Chemistry Lab")
+          print("Orientation: landscape")
+          print("ABI: arm64-v8a")
+          PY
+
+      - name: Generate launcher icons
+        shell: bash
+        run: |
+          set -e
+
+          if [ ! -f chemistry_icon.png ]; then
+            echo "ERROR: Upload chemistry_icon.png to repository root"
+            exit 1
+          fi
+
+          python3 -m pip install --quiet Pillow
+
+          python3 - <<'PY'
+          from PIL import Image
+
+          source = Image.open("chemistry_icon.png").convert("RGBA")
+
+          sizes = {
+              "mipmap-mdpi": 48,
+              "mipmap-hdpi": 72,
+              "mipmap-xhdpi": 96,
+              "mipmap-xxhdpi": 144,
+              "mipmap-xxxhdpi": 192,
+          }
+
+          base = "AndroidBuild/app/src/main/res"
+
+          for folder, size in sizes.items():
+              import os
+              path = os.path.join(base, folder)
+              os.makedirs(path, exist_ok=True)
+
+              icon = source.resize(
+                  (size, size),
+                  Image.Resampling.LANCZOS
+              )
+
+              icon.save(os.path.join(path, "ic_launcher.png"))
+              icon.save(os.path.join(path, "ic_launcher_round.png"))
+
+          print("Custom launcher icons generated")
+          PY
 
       - name: Configure Android NDK
         shell: bash
@@ -199,17 +329,13 @@ jobs:
           cp "$SDL_LIB" \
             "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a/"
 
-          test -f "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a/libSDL2.so"
-
-          echo "SDL2 ARM64 library ready"
-
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
           validate-wrappers: false
 
-      - name: Configure Gradle repositories and ARM64 only
+      - name: Configure Maven mirrors
         shell: bash
         run: |
           mkdir -p "$HOME/.gradle"
@@ -239,15 +365,6 @@ jobs:
                   google()
                   mavenCentral()
               }
-
-              afterEvaluate { project ->
-                  if (project.plugins.hasPlugin('com.android.application')) {
-                      project.android.defaultConfig.ndk.abiFilters.clear()
-                      project.android.defaultConfig.ndk.abiFilters.add('arm64-v8a')
-
-                      println "Chemistry Game: ARM64 only enabled"
-                  }
-              }
           }
 
           settingsEvaluated { settings ->
@@ -266,15 +383,6 @@ jobs:
               }
           }
           EOF
-
-      - name: Verify ARM64 SDL2 library
-        shell: bash
-        run: |
-          set -e
-
-          test -f AndroidBuild/app/jni/SDL2/arm64-v8a/libSDL2.so
-
-          echo "ARM64 SDL2 library exists"
 
       - name: Build Android APK
         working-directory: AndroidBuild
@@ -298,9 +406,9 @@ jobs:
 
           echo "APK generated successfully!"
 
-      - name: Upload Android APK
+      - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
-          name: Chemistry-Game-Android-ARM64
+          name: Chemistry-Lab-Android-ARM64
           path: AndroidBuild/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
