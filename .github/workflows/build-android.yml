@@ -30,8 +30,6 @@ jobs:
         run: |
           set -e
 
-          echo "ANDROID_HOME: $ANDROID_HOME"
-
           SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
             -type f -name sdkmanager | head -n 1)
 
@@ -40,19 +38,17 @@ jobs:
             exit 1
           fi
 
-          echo "Using: $SDKMANAGER"
-
           yes | "$SDKMANAGER" --licenses || true
 
           "$SDKMANAGER" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
-            "ndk;27.2.12479018"
+            "ndk;25.1.8937393"
 
           echo "ANDROID_HOME=$ANDROID_HOME" >> "$GITHUB_ENV"
           echo "ANDROID_SDK_ROOT=$ANDROID_HOME" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/27.2.12479018" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/25.1.8937393" >> "$GITHUB_ENV"
 
       - name: Extract project ZIP
         shell: bash
@@ -82,7 +78,7 @@ jobs:
 
           echo "GAME_ANDROID_DIR=$GITHUB_WORKSPACE/$GAME_DIR" >> "$GITHUB_ENV"
 
-          echo "Found game at: $GAME_DIR"
+          echo "Found game: $GAME_DIR"
 
       - name: Download SDL2
         shell: bash
@@ -203,13 +199,17 @@ jobs:
           cp "$SDL_LIB" \
             "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a/"
 
+          test -f "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a/libSDL2.so"
+
+          echo "SDL2 ARM64 library ready"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.9'
           validate-wrappers: false
 
-      - name: Configure Maven mirrors
+      - name: Configure Gradle repositories and ARM64 only
         shell: bash
         run: |
           mkdir -p "$HOME/.gradle"
@@ -239,6 +239,15 @@ jobs:
                   google()
                   mavenCentral()
               }
+
+              afterEvaluate { project ->
+                  if (project.plugins.hasPlugin('com.android.application')) {
+                      project.android.defaultConfig.ndk.abiFilters.clear()
+                      project.android.defaultConfig.ndk.abiFilters.add('arm64-v8a')
+
+                      println "Chemistry Game: ARM64 only enabled"
+                  }
+              }
           }
 
           settingsEvaluated { settings ->
@@ -258,30 +267,26 @@ jobs:
           }
           EOF
 
+      - name: Verify ARM64 SDL2 library
+        shell: bash
+        run: |
+          set -e
+
+          test -f AndroidBuild/app/jni/SDL2/arm64-v8a/libSDL2.so
+
+          echo "ARM64 SDL2 library exists"
+
       - name: Build Android APK
         working-directory: AndroidBuild
         shell: bash
         run: |
           set -e
 
-          for attempt in 1 2 3 4; do
-            echo "Build attempt $attempt"
-
-            if gradle \
-              --no-daemon \
-              --max-workers=2 \
-              --stacktrace \
-              assembleDebug; then
-              break
-            fi
-
-            if [ "$attempt" -eq 4 ]; then
-              echo "ERROR: Android build failed"
-              exit 1
-            fi
-
-            sleep $((attempt * 30))
-          done
+          gradle \
+            --no-daemon \
+            --max-workers=2 \
+            --stacktrace \
+            assembleDebug
 
           APK="app/build/outputs/apk/debug/app-debug.apk"
 
