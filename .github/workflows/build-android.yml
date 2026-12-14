@@ -25,15 +25,26 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
       - name: Install Android SDK and NDK
         shell: bash
         run: |
-          yes | sdkmanager --licenses || true
+          set -e
 
-          sdkmanager \
+          echo "ANDROID_HOME: $ANDROID_HOME"
+
+          SDKMANAGER=$(find "$ANDROID_HOME/cmdline-tools" \
+            -type f -name sdkmanager | head -n 1)
+
+          if [ -z "$SDKMANAGER" ]; then
+            echo "ERROR: sdkmanager not found"
+            exit 1
+          fi
+
+          echo "Using: $SDKMANAGER"
+
+          yes | "$SDKMANAGER" --licenses || true
+
+          "$SDKMANAGER" \
             "platform-tools" \
             "platforms;android-35" \
             "build-tools;35.0.0" \
@@ -52,11 +63,9 @@ jobs:
             -maxdepth 1 -type f -name "*.zip" | head -n 1)
 
           if [ -z "$ZIP_FILE" ]; then
-            echo "ERROR: Project ZIP not found!"
+            echo "ERROR: Project ZIP not found"
             exit 1
           fi
-
-          echo "Extracting: $ZIP_FILE"
 
           mkdir -p extracted
           unzip -q "$ZIP_FILE" -d extracted
@@ -65,20 +74,23 @@ jobs:
             -path "*/android/main.cpp" \
             -print -quit | xargs -r dirname)
 
-          if [ -z "$GAME_DIR" ] || [ ! -f "$GAME_DIR/main.cpp" ]; then
-            echo "ERROR: android/main.cpp not found in ZIP"
+          if [ -z "$GAME_DIR" ]; then
+            echo "ERROR: android/main.cpp not found"
             find extracted -maxdepth 4 -type f | head -100
             exit 1
           fi
 
           echo "GAME_ANDROID_DIR=$GITHUB_WORKSPACE/$GAME_DIR" >> "$GITHUB_ENV"
 
-          echo "Game source: $GAME_DIR"
+          echo "Found game at: $GAME_DIR"
 
       - name: Download SDL2
         shell: bash
         run: |
-          git clone --depth 1 --branch release-2.32.10 \
+          set -e
+
+          git clone --depth 1 \
+            --branch release-2.32.10 \
             https://github.com/libsdl-org/SDL.git SDL2
 
       - name: Prepare Android project
@@ -91,6 +103,7 @@ jobs:
           cp -a SDL2/android-project/. AndroidBuild/
 
           mkdir -p AndroidBuild/app/jni/src/game
+          mkdir -p AndroidBuild/app/jni/src/SDL2
           mkdir -p AndroidBuild/app/src/main/assets
 
           cp -a "$GAME_ANDROID_DIR"/. \
@@ -98,8 +111,6 @@ jobs:
 
           cp SDL2/src/main/android/SDL_android_main.c \
             AndroidBuild/app/jni/src/
-
-          mkdir -p AndroidBuild/app/jni/src/SDL2
 
           cp -a SDL2/include/. \
             AndroidBuild/app/jni/src/SDL2/
@@ -109,7 +120,7 @@ jobs:
               AndroidBuild/app/src/main/assets/
           fi
 
-          echo "Android project prepared."
+          echo "Android project prepared"
 
       - name: Configure Android NDK
         shell: bash
@@ -117,8 +128,6 @@ jobs:
           set -e
 
           JNI_DIR="$GITHUB_WORKSPACE/AndroidBuild/app/jni"
-
-          mkdir -p "$JNI_DIR"
 
           cat > "$JNI_DIR/Application.mk" <<'EOF'
           APP_ABI := arm64-v8a
@@ -135,7 +144,7 @@ jobs:
 
           LOCAL_MODULE := SDL2
           LOCAL_SRC_FILES := SDL2/$(TARGET_ARCH_ABI)/libSDL2.so
-          LOCAL_EXPORT_C_INCLUDES := $(LOCAL_PATH)/src/SDL2
+          LOCAL_EXPORT_C_INCLUDES := $(LOCAL_PATH)/src
           include $(PREBUILT_SHARED_LIBRARY)
 
           include $(CLEAR_VARS)
@@ -147,9 +156,8 @@ jobs:
               src/game/main.cpp
 
           LOCAL_C_INCLUDES := \
-              $(LOCAL_PATH)/src/game \
-              $(LOCAL_PATH)/src/SDL2 \
-              $(LOCAL_PATH)/src/SDL2/include
+              $(LOCAL_PATH)/src \
+              $(LOCAL_PATH)/src/game
 
           LOCAL_SHARED_LIBRARIES := SDL2
 
@@ -162,12 +170,6 @@ jobs:
               -ldl
 
           include $(BUILD_SHARED_LIBRARY)
-
-          $(call import-module,SDL)
-          EOF
-
-          cat > "$JNI_DIR/SDL2/Android.mk" <<'EOF'
-          LOCAL_PATH := $(call my-dir)
           EOF
 
       - name: Build SDL2 native library
@@ -175,10 +177,8 @@ jobs:
         run: |
           set -e
 
-          cd SDL2
-
-          mkdir -p build-android
-          cd build-android
+          mkdir -p SDL2/build-android
+          cd SDL2/build-android
 
           cmake .. \
             -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
@@ -193,10 +193,15 @@ jobs:
 
           mkdir -p "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a"
 
-          find . -name "libSDL2.so" -exec cp {} \
-            "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a/" \;
+          SDL_LIB=$(find . -name libSDL2.so -type f | head -n 1)
 
-          test -f "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a/libSDL2.so"
+          if [ -z "$SDL_LIB" ]; then
+            echo "ERROR: libSDL2.so not generated"
+            exit 1
+          fi
+
+          cp "$SDL_LIB" \
+            "$GITHUB_WORKSPACE/AndroidBuild/app/jni/SDL2/arm64-v8a/"
 
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
@@ -213,16 +218,24 @@ jobs:
           allprojects {
               buildscript {
                   repositories {
-                      maven { url 'https://maven.aliyun.com/repository/google' }
-                      maven { url 'https://maven.aliyun.com/repository/central' }
+                      maven {
+                          url 'https://maven.aliyun.com/repository/google'
+                      }
+                      maven {
+                          url 'https://maven.aliyun.com/repository/central'
+                      }
                       google()
                       mavenCentral()
                   }
               }
 
               repositories {
-                  maven { url 'https://maven.aliyun.com/repository/google' }
-                  maven { url 'https://maven.aliyun.com/repository/central' }
+                  maven {
+                      url 'https://maven.aliyun.com/repository/google'
+                  }
+                  maven {
+                      url 'https://maven.aliyun.com/repository/central'
+                  }
                   google()
                   mavenCentral()
               }
@@ -231,8 +244,12 @@ jobs:
           settingsEvaluated { settings ->
               settings.pluginManagement {
                   repositories {
-                      maven { url 'https://maven.aliyun.com/repository/gradle-plugin' }
-                      maven { url 'https://maven.aliyun.com/repository/google' }
+                      maven {
+                          url 'https://maven.aliyun.com/repository/gradle-plugin'
+                      }
+                      maven {
+                          url 'https://maven.aliyun.com/repository/google'
+                      }
                       google()
                       gradlePluginPortal()
                       mavenCentral()
@@ -259,7 +276,7 @@ jobs:
             fi
 
             if [ "$attempt" -eq 4 ]; then
-              echo "Android build failed after 4 attempts."
+              echo "ERROR: Android build failed"
               exit 1
             fi
 
@@ -269,12 +286,12 @@ jobs:
           APK="app/build/outputs/apk/debug/app-debug.apk"
 
           if [ ! -f "$APK" ]; then
-            echo "ERROR: APK not generated."
+            echo "ERROR: APK not found"
             find app/build/outputs -type f || true
             exit 1
           fi
 
-          echo "APK generated successfully."
+          echo "APK generated successfully!"
 
       - name: Upload Android APK
         uses: actions/upload-artifact@v4
